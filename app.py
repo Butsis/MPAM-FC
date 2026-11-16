@@ -314,15 +314,27 @@ def load_all_matches(fingerprint):
                 sheet3 = xls.parse("Sheet3") if "Sheet3" in xls.sheet_names else pd.DataFrame()
                 sheet4 = xls.parse("Sheet4") if "Sheet4" in xls.sheet_names else pd.DataFrame()
         except Exception:
-            skipped.append(f)
+            skipped.append(f"{f} (could not be read)")
             continue
 
         # The first column header looks like "NAME" but is typed with Greek
         # lookalike letters in the source file, so rename it explicitly.
         sheet2 = sheet2.rename(columns={sheet2.columns[0]: "NAME"})
         sheet2 = sheet2[sheet2["NAME"].notna()].copy()
+        # Stray spaces would split one player into two ("ΚΝΑJ " vs "ΚΝΑJ").
+        sheet2["NAME"] = sheet2["NAME"].astype(str).str.split().str.join(" ")
+        sheet2 = sheet2[sheet2["NAME"] != ""]
         if sheet2.empty:
-            skipped.append(f)
+            skipped.append(f"{f} (no players in Sheet2)")
+            continue
+
+        # Every page sorts and groups by date, so a match needs one. A typed
+        # date like 07/11/2026 is read day-first (7 Nov), the Greek way.
+        date_val = None
+        if "Date" in sheet1.columns and sheet1["Date"].notna().any():
+            date_val = pd.to_datetime(sheet1["Date"].dropna().iloc[0], dayfirst=True, errors="coerce")
+        if date_val is None or pd.isna(date_val):
+            skipped.append(f"{f} (no valid Date in Sheet1)")
             continue
 
         text_cols = ["NAME", "POSITION", "Playing Type", "Opponent", "Competition", "Outcome"]
@@ -341,10 +353,6 @@ def load_all_matches(fingerprint):
         if "Location" in sheet1.columns and sheet1["Location"].notna().any():
             location_raw = str(sheet1["Location"].dropna().iloc[0]).strip()
         is_home = _normalize(location_raw) == "εντος"
-
-        date_val = None
-        if "Date" in sheet1.columns and sheet1["Date"].notna().any():
-            date_val = pd.to_datetime(sheet1["Date"].dropna().iloc[0])
 
         matchup = f"{TEAM_NAME} vs {opponent}" if is_home else f"{opponent} vs {TEAM_NAME}"
 
@@ -399,7 +407,7 @@ def load_all_matches(fingerprint):
             sheet4 = sheet4[sheet4["Player"].notna()]
             sheet2_names = set(sheet2["NAME"].astype(str).str.strip())
             for _, r in sheet4.iterrows():
-                name = str(r["Player"]).strip()
+                name = " ".join(str(r["Player"]).split())
                 if not name:
                     continue
                 distance = pd.to_numeric(r["Distance"], errors="coerce")
@@ -552,7 +560,10 @@ else:
     selected_match_meta = None
 
 # ---- Player filter (searchable) — Player Stats and Compare views ----
-if view_mode in ("Player Stats", "Compare"):
+# Compare has a Player / Team switch on the page; its value is already in
+# session_state when this runs, so the player picker can hide for Team.
+compare_subject = st.session_state.get("compare_subject", "Player")
+if view_mode == "Player Stats" or (view_mode == "Compare" and compare_subject == "Player"):
     st.sidebar.markdown("### 🔍 Select Player")
     if selected_match_id == "ALL":
         scoped_df = combined_df
@@ -585,7 +596,7 @@ else:
     st.sidebar.markdown(f"**{len(matches)} matches loaded**")
 
 if skipped_files:
-    st.sidebar.caption(f"⚠️ Skipped unreadable files: {', '.join(skipped_files)}")
+    st.sidebar.caption(f"⚠️ Skipped files: {', '.join(skipped_files)}")
 
 if gps_unmatched:
     st.sidebar.caption(
@@ -909,7 +920,184 @@ def cmp_diff(m, this_val, avg_val):
     return f"{sign}{text}", color
 
 
+
+# ---- Team version: the team in one match vs the team's other matches -------
+# Same rules and colors as the player version, without the minutes rule.
+# Stats come from the same sheets as the Team Stats page (Sheet1 = "T",
+# Sheet2 summed over players = "P", Sheet3 = "O", GPS team totals = "G").
+def _src(prefix, *cols):
+    def get(r):
+        total = 0.0
+        for c in cols:
+            v = pd.to_numeric(r.get(f"{prefix}:{c}"), errors="coerce")
+            if pd.isna(v):
+                return None  # e.g. no Sheet3 / no GPS for this match
+            total += float(v)
+        return total
+    return get
+
+
+def _tcount(label, prefix, cols, diff="pct", better="high", fmt_kind="num"):
+    return _count(label, _src(prefix, *cols), diff=diff, better=better, fmt_kind=fmt_kind)
+
+
+def _trate(label, prefix, num_cols, den_cols):
+    num, den = _src(prefix, *num_cols), _src(prefix, *den_cols)
+    return {"label": label, "kind": "rate", "num": lambda r: num(r) or 0.0, "den": lambda r: den(r) or 0.0,
+            "diff": "pts", "better": "high", "fmt": "pct", "attempts": True}
+
+
+T_DUEL_TOTALS = ["Total Offensive Duels", "Total Defensive Duels", "Total Aerial Duels"]
+T_DUEL_WON = ["Offensive Duels Won", "Defensive Duels Won", "Aerial Duels Won"]
+COMPARE_TEAM = {
+    "Result": [
+        _tcount("Goals Scored", "T", ["Goals Scored"], diff="event"),
+        _tcount("Goals Conceded", "T", ["Goals Conceded"], diff="event", better="low"),
+    ],
+    "Shooting": [
+        _tcount("Total Shots", "P", SHOT_COLS),
+        _tcount("Shots On Target", "P", ["INSIDE ON TARGET", "OUTSIDE ON TARGET"]),
+        _tcount("Shots Inside the Box", "P", ["INSIDE ON TARGET", "INSIDE OFF TARGET", "INSIDE BLOCKED"]),
+        _tcount("Big Chances", "P", ["BIG CHANCES SCORED", "BIG CHANCES MISSED"]),
+    ],
+    "Shots Against": [
+        _tcount("Shots Against", "O", ["Total Shots Opp"], better="low"),
+        _tcount("On Target Against", "O", ["Shots On Target Opp"], better="low"),
+        _tcount("Big Chances Against", "O", ["Big Chances Opp"], better="low"),
+    ],
+    "Duels": [
+        _tcount("Total Duels", "T", T_DUEL_TOTALS),
+        _trate("Duels Won %", "T", T_DUEL_WON, T_DUEL_TOTALS),
+        _trate("Offensive Duels Won %", "T", ["Offensive Duels Won"], ["Total Offensive Duels"]),
+        _trate("Defensive Duels Won %", "T", ["Defensive Duels Won"], ["Total Defensive Duels"]),
+        _trate("Aerial Duels Won %", "T", ["Aerial Duels Won"], ["Total Aerial Duels"]),
+    ],
+    "Passing": [
+        _tcount("Total Passes", "P", PASS_COLS),
+        _trate("Pass Accuracy %", "P", ["ACCURATE PASSES"], PASS_COLS),
+        _trate("Opp. Half Pass Accuracy %", "P", ["OPPS HALF ACCURATE PASSES"], ["PASSES OPPS HALF"]),
+        _tcount("Progressive Passes", "P", ["PROGRESSIVE PASSES"]),
+        _trate("Progressive Pass Accuracy %", "P", ["ACCURATE PROGRESSIVE PASSES"], ["PROGRESSIVE PASSES"]),
+        _trate("Cross Accuracy %", "P", ["ACCURATE CROSSES"], ["CROSSES"]),
+        _trate("Long Ball Accuracy %", "P", ["SUCCESSFUL LONG BALLS"], ["TOTAL LONG BALLS"]),
+    ],
+    "Creativity": [
+        _tcount("Big Chances Created", "T", ["Created"]),
+        _tcount("Key Passes", "P", ["KEY PASSES"]),
+    ],
+    "Possession": [
+        _tcount("Possessions Lost", "T", ["Possession Lost Own Half", "Possession Lost Own Half led to a shot",
+                                          "Possession Lost Opps Half", "Possession Lost Opps Half led to a shot"], better="low"),
+        _tcount("Ball Recoveries", "T", ["Ball Recoveries Own Half", "Ball Recoveries Own Half led to a shot",
+                                         "Ball Recoveries Opps Half", "Ball Recoveries Opps Half led to a shot"]),
+    ],
+    "Defending & Discipline": [
+        _tcount("Tackles Won", "P", ["TACKLES WON"]),
+        _tcount("Fouls Won", "T", ["Fouls Won"]),
+        _tcount("Fouls Committed", "T", ["Fouls Commited"], better="low"),
+        _tcount("Yellow Cards", "T", ["Yellow Cards"], better="low"),
+    ],
+    "Set Pieces": [
+        _tcount("Corners", "T", ["Corners"]),
+        _tcount("Corners Against", "T", ["Opps Corners"], better="low"),
+    ],
+    "GPS": [
+        _tcount("Total Distance (meters)", "G", ["Total Distance"], fmt_kind="m"),
+        _tcount("Total Dist. Speed 20→25", "G", ["Total Dist Speed"], fmt_kind="m"),
+        {"label": "Avg Max Speed (km/h)", "kind": "peak", "fn": _src("G", "Avg Max Speed"),
+         "diff": "pct", "better": "high", "fmt": "kmh"},
+    ],
+}
+
+
+def compare_tables(categories, this, others, with_avg, avg_header):
+    """One table per category: This Match | avg | +/- (avg columns only when
+    there are enough other matches). A category with nothing for this match
+    (no GPS, no Sheet3) gets a short note instead."""
+    for cat, metrics in categories.items():
+        st.markdown(f'<div class="section-title">{cat}</div>', unsafe_allow_html=True)
+        values = [cmp_value(m, this) for m in metrics]
+        if all(v is None for v in values):
+            st.caption(f"No {cat} data for this match.")
+            continue
+        if with_avg:
+            body = f"<tr><th></th><th>This Match</th><th>{avg_header}</th><th>+/-</th></tr>"
+        else:
+            body = "<tr><th></th><th>This Match</th></tr>"
+        for m, tv in zip(metrics, values):
+            body += f'<tr><td>{m["label"]}</td><td style="color:#e5e5e5;">{cmp_fmt(m, tv)}{cmp_attempts(m, this)}</td>'
+            if with_avg:
+                av = cmp_average(m, others)
+                dtext, dcolor = cmp_diff(m, tv, av)
+                body += (f'<td style="color:#a3a3a3;">{cmp_fmt(m, av)}</td>'
+                         f'<td style="font-weight:700; color:{dcolor}; white-space:nowrap;">{dtext}</td>')
+            body += "</tr>"
+        st.markdown(f'<table class="compare-table">{body}</table>', unsafe_allow_html=True)
+
+
+def _match_label(r):
+    return f'{r["__matchup"]} ({r["__date"].strftime("%d %b %Y")})'
+
+
 if view_mode == "Compare":
+    n_scope = len(matches)
+    _subtitle = "Team Progress" if compare_subject == "Team" else "Player Progress"
+    st.markdown(
+        f"""
+        <div class="center-header">
+            <img src="data:image/png;base64,{LOGO_B64}">
+            <p class="matchup">Compare</p>
+            <p class="team-sub">{n_scope} {scope_word}Match{'es' if n_scope != 1 else ''}{month_suffix} · {_subtitle}</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.radio("Compare", ["Player", "Team"], horizontal=True, key="compare_subject", label_visibility="collapsed")
+
+    if compare_subject == "Team":
+        # One record per match in the current filters, newest first.
+        _p_cols = [c for c in combined_df.columns if c not in NON_STAT_COLS]
+        _p_sums = combined_df.groupby("__match_id")[_p_cols].sum()
+        team_records = []
+        for mm in sorted(matches, key=lambda x: x["date"], reverse=True):
+            mid = mm["match_id"]
+            _t = team_df[team_df["__match_id"] == mid]
+            if _t.empty:
+                continue
+            rec = {"__match_id": mid, "__matchup": mm["matchup"], "__date": mm["date"]}
+            rec.update({f"T:{k}": v for k, v in _t.iloc[0].items()})
+            if mid in _p_sums.index:
+                rec.update({f"P:{k}": v for k, v in _p_sums.loc[mid].items()})
+            _o = opponent_df[opponent_df["__match_id"] == mid] if not opponent_df.empty else opponent_df
+            if not _o.empty:
+                rec.update({f"O:{k}": v for k, v in _o.iloc[0].items()})
+            if mid in gps_match_totals.index:
+                rec.update({f"G:{k}": v for k, v in gps_match_totals.loc[mid].items()})
+            team_records.append(rec)
+
+        st.markdown(f'<h2 style="margin:0.3rem 0 0.2rem 0;">{TEAM_NAME}</h2>', unsafe_allow_html=True)
+        if not team_records:
+            st.info("No team data for these filters.")
+            st.stop()
+        t_labels = [_match_label(r) for r in team_records]
+        if "compare_team_match" not in st.session_state or st.session_state["compare_team_match"] not in t_labels:
+            st.session_state["compare_team_match"] = t_labels[0]
+        chosen = st.selectbox("Match", t_labels, key="compare_team_match")
+        this = team_records[t_labels.index(chosen)]
+        others = [r for r in team_records if r["__match_id"] != this["__match_id"]]
+        with_avg = len(others) >= GPS_MIN_OTHER_MATCHES
+        st.caption(f'{outcome_label(this["T:Outcome"])} · {fmt(this["T:Goals Scored"])}-{fmt(this["T:Goals Conceded"])} '
+                   f'· {this["T:Competition"]}')
+        if not with_avg:
+            st.caption(f"Season comparison appears once there are {GPS_MIN_OTHER_MATCHES} other matches "
+                       f"in these filters.")
+        compare_tables(COMPARE_TEAM, this, others, with_avg, "Team Avg")
+        if with_avg:
+            st.caption(f"Team Avg = the team's other {len(others)} matches in these filters.")
+        st.markdown("---")
+        st.caption("MPAM FC · Team Progress")
+        st.stop()
+
     cmp_player_rows = combined_df[combined_df["NAME"] == selected_player].copy()
     _gps_cols = gps_df[["NAME", "__match_id", "Distance", "Max Speed", "Dist Speed 20-25"]].rename(
         columns={"Distance": "GPS Distance", "Max Speed": "GPS MaxSpeed", "Dist Speed 20-25": "GPS DistSpeed"}
@@ -920,25 +1108,11 @@ if view_mode == "Compare":
     _pos_mode = cmp_player_rows["POSITION"].mode()
     cmp_position = _pos_mode.iat[0] if not _pos_mode.empty else cmp_player_rows["POSITION"].iloc[0]
     cmp_categories = COMPARE_GK if str(cmp_position).strip().upper() == "GK" else COMPARE_OUTFIELD
-    n_scope = len(matches)
 
-    st.markdown(
-        f"""
-        <div class="center-header">
-            <img src="data:image/png;base64,{LOGO_B64}">
-            <p class="matchup">Compare</p>
-            <p class="team-sub">{n_scope} {scope_word}Match{'es' if n_scope != 1 else ''}{month_suffix} · Player Progress</p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
     st.markdown(f'<h2 style="margin:0.3rem 0 0.2rem 0;">{selected_player}</h2>', unsafe_allow_html=True)
     st.markdown(f"**Position:** {format_position(cmp_position)}")
 
-    def _label(r):
-        return f'{r["__matchup"]} ({r["__date"].strftime("%d %b %Y")})'
-
-    cmp_labels = [_label(r) for r in cmp_records]
+    cmp_labels = [_match_label(r) for r in cmp_records]
     if "compare_match" not in st.session_state or st.session_state["compare_match"] not in cmp_labels:
         st.session_state["compare_match"] = cmp_labels[0]
     chosen = st.selectbox("Match", cmp_labels, key="compare_match")
@@ -955,25 +1129,7 @@ if view_mode == "Compare":
         st.caption(f"Season comparison appears once he has {GPS_MIN_OTHER_MATCHES} other matches "
                    f"with {GPS_MIN_MINUTES}+ minutes.")
 
-    for cat, metrics in cmp_categories.items():
-        st.markdown(f'<div class="section-title">{cat}</div>', unsafe_allow_html=True)
-        if cat == "GPS" and pd.isna(pd.to_numeric(this.get("GPS Distance"), errors="coerce")):
-            st.caption("No GPS data for this match.")
-            continue
-        if with_avg:
-            body = "<tr><th></th><th>This Match</th><th>His Avg</th><th>+/-</th></tr>"
-        else:
-            body = "<tr><th></th><th>This Match</th></tr>"
-        for m in metrics:
-            tv = cmp_value(m, this)
-            body += f'<tr><td>{m["label"]}</td><td style="color:#e5e5e5;">{cmp_fmt(m, tv)}{cmp_attempts(m, this)}</td>'
-            if with_avg:
-                av = cmp_average(m, others)
-                dtext, dcolor = cmp_diff(m, tv, av)
-                body += (f'<td style="color:#a3a3a3;">{cmp_fmt(m, av)}</td>'
-                         f'<td style="font-weight:700; color:{dcolor}; white-space:nowrap;">{dtext}</td>')
-            body += "</tr>"
-        st.markdown(f'<table class="compare-table">{body}</table>', unsafe_allow_html=True)
+    compare_tables(cmp_categories, this, others, with_avg, "His Avg")
     if with_avg:
         avg_mins = sum(float(r["MINUTES"]) for r in others) / len(others)
         st.caption(f"His Avg = his other {len(others)} matches with {GPS_MIN_MINUTES}+ minutes "

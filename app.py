@@ -292,6 +292,19 @@ def _files_fingerprint():
     return tuple((f, os.path.getmtime(f)) for f in discover_match_files())
 
 
+# ---- Matches without video ----------------------------------------------
+# Some matches have no footage, so only what is known without video is
+# filled in (result, cards, lineup/minutes, GPS) and every event cell is left
+# BLANK. Such a match is spotted automatically: all of Sheet1's event cells
+# are blank and Sheet2's event columns are empty. It still counts for the
+# result, record, goals, cards, minutes and GPS, but it is left out of every
+# event stat (shots, passes, duels...) and of every event average, so its
+# blanks never show up as zeros. Rule for data entry: leave unknown cells
+# blank — a 0 counts as a real 0.
+KNOWN_WITHOUT_VIDEO_TEAM = {"Goals Scored", "Goals Conceded", "Yellow Cards", "Red Cards"}
+KNOWN_WITHOUT_VIDEO_PLAYER = {"MINUTES", "GOAL", "ASSISTS", "YELLOW CARDS", "RED CARDS", "GOALS CONCEDED"}
+
+
 @st.cache_data
 def load_all_matches(fingerprint):
     match_files = [f for f, _ in fingerprint]
@@ -338,6 +351,19 @@ def load_all_matches(fingerprint):
             continue
 
         text_cols = ["NAME", "POSITION", "Playing Type", "Opponent", "Competition", "Outcome"]
+        team_text_cols = ["Opponent", "Competition", "Outcome", "Location", "Surface"]
+
+        # No-video match? (see KNOWN_WITHOUT_VIDEO_* above)
+        _s1_events = [c for c in sheet1.columns
+                      if c not in team_text_cols and c not in ("Date", "Round", "Game ID")
+                      and c not in KNOWN_WITHOUT_VIDEO_TEAM]
+        _s2_events = [c for c in sheet2.columns
+                      if c not in text_cols and c not in ("Round", "Game ID")
+                      and c not in KNOWN_WITHOUT_VIDEO_PLAYER]
+        _s1_blank = bool(_s1_events) and sheet1[_s1_events].iloc[0].isna().all()
+        _s2_empty = (sheet2[_s2_events].apply(pd.to_numeric, errors="coerce").fillna(0) == 0).all().all()
+        no_events = bool(_s1_blank and _s2_empty)
+
         for col in sheet2.columns:
             if col not in text_cols:
                 sheet2[col] = pd.to_numeric(sheet2[col], errors="coerce").fillna(0)
@@ -368,10 +394,10 @@ def load_all_matches(fingerprint):
             "competition": competition,
             "opponent": opponent,
             "date": date_val,
+            "no_events": no_events,
         })
 
         # Team-level row, straight from Sheet1 (one row per match)
-        team_text_cols = ["Opponent", "Competition", "Outcome", "Location", "Surface"]
         team_row = sheet1.iloc[0].copy()
         for col in sheet1.columns:
             if col not in team_text_cols and col != "Date":
@@ -454,6 +480,23 @@ def load_all_matches(fingerprint):
 
 
 combined_df, team_df, opponent_df, gps_df, gps_team_df, matches, skipped_files, gps_unmatched = load_all_matches(_files_fingerprint())
+
+# Matches with no video (no event data): see KNOWN_WITHOUT_VIDEO_* above.
+NO_EVENT_IDS = {m["match_id"] for m in matches if m.get("no_events")}
+MATCH_SHORT = {m["match_id"]: f'{m["opponent"]} ({m["date"].strftime("%d %b")})' for m in matches}
+NO_VIDEO_NOTE = "📹 No video for this match, so there are no event stats (shots, passes, duels…). Result, cards, minutes and GPS are shown."
+NO_VIDEO_NOTE_ALL = "📹 None of these matches has video, so there are no event stats (shots, passes, duels…). Result, cards, minutes and GPS are shown."
+
+
+def no_video_caption(match_ids, labels):
+    """'Event stats from 11 of 12 matches (no video: …)' — or None if all have video."""
+    missing = [labels[i] for i in match_ids if i in NO_EVENT_IDS]
+    if not missing:
+        return None
+    n = len(set(match_ids))
+    return (f"📹 Event stats come from {n - len(missing)} of {n} matches "
+            f"(no video: {', '.join(missing)}). Result, cards, minutes and GPS include every match.")
+
 
 if combined_df.empty:
     st.error("No match files found. Add at least one .xlsx match export to this app's folder.")
@@ -782,8 +825,10 @@ def _col_or_none(col):
     return get
 
 
-def _count(label, fn, diff="event", better="high", fmt_kind="num"):
-    return {"label": label, "kind": "count", "fn": fn, "diff": diff, "better": better, "fmt": fmt_kind}
+def _count(label, fn, diff="event", better="high", fmt_kind="num", known=False):
+    # known=True: also known in a match with no video (goals, cards, GPS...)
+    return {"label": label, "kind": "count", "fn": fn, "diff": diff, "better": better, "fmt": fmt_kind,
+            "known": known}
 
 
 def _rate(label, num_cols, den_cols, attempts=True):
@@ -802,7 +847,7 @@ def cmp_attempts(m, r):
 
 
 def _peak(label, fn):
-    return {"label": label, "kind": "peak", "fn": fn, "diff": "pct", "better": "high", "fmt": "kmh"}
+    return {"known": True, "label": label, "kind": "peak", "fn": fn, "diff": "pct", "better": "high", "fmt": "kmh"}
 
 
 CMP_DUELS = [
@@ -821,14 +866,14 @@ CMP_PASSING = [
     _rate("Long Ball Accuracy %", ["SUCCESSFUL LONG BALLS"], ["TOTAL LONG BALLS"]),
 ]
 CMP_GPS = [
-    _count("Distance (meters)", _col_or_none("GPS Distance"), diff="pct", fmt_kind="m"),
-    _count("Dist. Speed 20→25", _col_or_none("GPS DistSpeed"), diff="pct", fmt_kind="m"),
+    _count("Distance (meters)", _col_or_none("GPS Distance"), diff="pct", fmt_kind="m", known=True),
+    _count("Dist. Speed 20→25", _col_or_none("GPS DistSpeed"), diff="pct", fmt_kind="m", known=True),
     _peak("Max Speed (km/h)", _col_or_none("GPS MaxSpeed")),
 ]
 COMPARE_OUTFIELD = {
     "Attacking": [
-        _count("Goals", _cols("GOAL")),
-        _count("Assists", _cols("ASSISTS")),
+        _count("Goals", _cols("GOAL"), known=True),
+        _count("Assists", _cols("ASSISTS"), known=True),
         _count("Total Shots", _cols(*SHOT_COLS)),
         _count("Shots On Target", _cols("INSIDE ON TARGET", "OUTSIDE ON TARGET")),
         _count("Key Passes", _cols("KEY PASSES")),
@@ -850,7 +895,7 @@ COMPARE_OUTFIELD = {
 COMPARE_GK = {
     "Goalkeeping": [
         _count("Saves", _cols("SAVES INSIDE THE BOX", "SAVES OUTSIDE THE BOX")),
-        _count("Goals Conceded", _cols("GOALS CONCEDED"), better="low"),
+        _count("Goals Conceded", _cols("GOALS CONCEDED"), better="low", known=True),
         _count("Big Chances Saved", _cols("BIG CHANCES SAVED")),
         _rate("Save %", ["SAVES INSIDE THE BOX", "SAVES OUTSIDE THE BOX"],
               ["SAVES INSIDE THE BOX", "SAVES OUTSIDE THE BOX", "GOALS CONCEDED"], attempts=False),
@@ -861,8 +906,15 @@ COMPARE_GK = {
 }
 
 
+def cmp_unknown(m, r):
+    """True when this stat can't be known for this match (no video)."""
+    return r["__match_id"] in NO_EVENT_IDS and not m.get("known")
+
+
 def cmp_value(m, r):
     """A metric's value for one match row (None = not available)."""
+    if cmp_unknown(m, r):
+        return None
     if m["kind"] == "rate":
         den = m["den"](r)
         return m["num"](r) / den * 100 if den > 0 else None
@@ -873,7 +925,7 @@ def cmp_average(m, rows):
     """His average over `rows` (his other qualifying matches), or None if
     fewer than GPS_MIN_OTHER_MATCHES of them have this metric."""
     if m["kind"] == "rate":
-        valid = [r for r in rows if m["den"](r) > 0]
+        valid = [r for r in rows if not cmp_unknown(m, r) and m["den"](r) > 0]
         if len(valid) < GPS_MIN_OTHER_MATCHES:
             return None
         return sum(m["num"](r) for r in valid) / sum(m["den"](r) for r in valid) * 100
@@ -938,7 +990,9 @@ def _src(prefix, *cols):
 
 
 def _tcount(label, prefix, cols, diff="pct", better="high", fmt_kind="num"):
-    return _count(label, _src(prefix, *cols), diff=diff, better=better, fmt_kind=fmt_kind)
+    # Known without video: GPS, and Sheet1's result/cards columns
+    known = prefix == "G" or (prefix == "T" and set(cols) <= KNOWN_WITHOUT_VIDEO_TEAM)
+    return _count(label, _src(prefix, *cols), diff=diff, better=better, fmt_kind=fmt_kind, known=known)
 
 
 def _trate(label, prefix, num_cols, den_cols):
@@ -1004,7 +1058,7 @@ COMPARE_TEAM = {
     "GPS": [
         _tcount("Total Distance (meters)", "G", ["Total Distance"], fmt_kind="m"),
         _tcount("Total Dist. Speed 20→25", "G", ["Total Dist Speed"], fmt_kind="m"),
-        {"label": "Avg Max Speed (km/h)", "kind": "peak", "fn": _src("G", "Avg Max Speed"),
+        {"label": "Avg Max Speed (km/h)", "kind": "peak", "fn": _src("G", "Avg Max Speed"), "known": True,
          "diff": "pct", "better": "high", "fmt": "kmh"},
     ],
 }
@@ -1013,8 +1067,14 @@ COMPARE_TEAM = {
 def compare_tables(categories, this, others, with_avg, avg_header):
     """One table per category: This Match | avg | +/- (avg columns only when
     there are enough other matches). A category with nothing for this match
-    (no GPS, no Sheet3) gets a short note instead."""
+    (no GPS, no Sheet3) gets a short note instead. For a match with no video
+    only the stats known without video are listed (one note at the top of the
+    page says why)."""
     for cat, metrics in categories.items():
+        if this["__match_id"] in NO_EVENT_IDS:
+            metrics = [m for m in metrics if m.get("known")]
+            if not metrics:
+                continue
         st.markdown(f'<div class="section-title">{cat}</div>', unsafe_allow_html=True)
         values = [cmp_value(m, this) for m in metrics]
         if all(v is None for v in values):
@@ -1091,9 +1151,15 @@ if view_mode == "Compare":
         if not with_avg:
             st.caption(f"Season comparison appears once there are {GPS_MIN_OTHER_MATCHES} other matches "
                        f"in these filters.")
+        if this["__match_id"] in NO_EVENT_IDS:
+            st.info(NO_VIDEO_NOTE)
         compare_tables(COMPARE_TEAM, this, others, with_avg, "Team Avg")
         if with_avg:
-            st.caption(f"Team Avg = the team's other {len(others)} matches in these filters.")
+            _cap = f"Team Avg = the team's other {len(others)} matches in these filters."
+            _k = sum(r["__match_id"] in NO_EVENT_IDS for r in others)
+            if _k:
+                _cap += f" Event stats leave out the {_k} with no video."
+            st.caption(_cap)
         st.markdown("---")
         st.caption("MPAM FC · Team Progress")
         st.stop()
@@ -1129,11 +1195,17 @@ if view_mode == "Compare":
         st.caption(f"Season comparison appears once he has {GPS_MIN_OTHER_MATCHES} other matches "
                    f"with {GPS_MIN_MINUTES}+ minutes.")
 
+    if this["__match_id"] in NO_EVENT_IDS:
+        st.info(NO_VIDEO_NOTE)
     compare_tables(cmp_categories, this, others, with_avg, "His Avg")
     if with_avg:
         avg_mins = sum(float(r["MINUTES"]) for r in others) / len(others)
-        st.caption(f"His Avg = his other {len(others)} matches with {GPS_MIN_MINUTES}+ minutes "
-                   f"(he averaged {fmt(round_half_up(avg_mins))}' in them).")
+        _cap = (f"His Avg = his other {len(others)} matches with {GPS_MIN_MINUTES}+ minutes "
+                f"(he averaged {fmt(round_half_up(avg_mins))}' in them).")
+        _k = sum(r["__match_id"] in NO_EVENT_IDS for r in others)
+        if _k:
+            _cap += f" Event stats leave out the {_k} with no video."
+        st.caption(_cap)
 
     st.markdown("---")
     st.caption("MPAM FC · Player Progress")
@@ -1243,174 +1315,194 @@ if view_mode == "Player Stats":
         })
         html_table(breakdown)
 
-    def render_duels():
-        st.markdown('<div class="section-title">🥊 Duels</div>', unsafe_allow_html=True)
-        total_duels_won = row["OFFENSIVE DUELS WON"] + row["DEFENSIVE DUELS WON"] + row["AERIAL DUES WON"]
-        total_duels = row["TOTAL OFFENSIVE DUELS"] + row["TOTAL DEFENSIVE DUELS"] + row["TOTAL AERIAL DUELS"]
-        stat_table([
-            ("Offensive Duels", f'{fmt(row["OFFENSIVE DUELS WON"])} / {fmt(row["TOTAL OFFENSIVE DUELS"])} won ({pct(row["OFFENSIVE DUELS WON"], row["TOTAL OFFENSIVE DUELS"])})'),
-            ("Defensive Duels", f'{fmt(row["DEFENSIVE DUELS WON"])} / {fmt(row["TOTAL DEFENSIVE DUELS"])} won ({pct(row["DEFENSIVE DUELS WON"], row["TOTAL DEFENSIVE DUELS"])})'),
-            ("Aerial Duels", f'{fmt(row["AERIAL DUES WON"])} / {fmt(row["TOTAL AERIAL DUELS"])} won ({pct(row["AERIAL DUES WON"], row["TOTAL AERIAL DUELS"])})'),
-            ("Total Duels", f'{fmt(total_duels_won)} / {fmt(total_duels)} won ({pct(total_duels_won, total_duels)})'),
-        ])
+    # Matches on this page; if none has video there are no event stats at all.
+    _page_ids = list(player_history["__match_id"].unique()) if is_all_games else [selected_match_id]
+    player_no_video = all(i in NO_EVENT_IDS for i in _page_ids)
+    if is_all_games and not player_no_video:
+        _cap = no_video_caption(_page_ids, MATCH_SHORT)
+        if _cap:
+            st.caption(_cap)
 
-
-    if is_gk:
-        # ------------------------------------------------------------------------
-        # Goalkeeper (shown first, replaces Shooting, for GKs only)
-        # ------------------------------------------------------------------------
-        st.markdown('<div class="section-title">🧤 Goalkeeper</div>', unsafe_allow_html=True)
-        total_saves = row["SAVES INSIDE THE BOX"] + row["SAVES OUTSIDE THE BOX"]
-        gk_rows = [
-            ("Goals Conceded", fmt(row["GOALS CONCEDED"])),
-            ("Total Saves", fmt(total_saves)),
-            ("Saves — Inside the Box", fmt(row["SAVES INSIDE THE BOX"])),
-            ("Saves — Outside the Box", fmt(row["SAVES OUTSIDE THE BOX"])),
-            ("Big Chances Saved", fmt(row["BIG CHANCES SAVED"])),
-        ]
-        if row["PENALTY SAVED"] > 0:
-            gk_rows.append(("Penalty Saved", fmt(row["PENALTY SAVED"])))
-        stat_table(gk_rows)
-    else:
-        # ------------------------------------------------------------------------
-        # Shooting
-        # ------------------------------------------------------------------------
-        st.markdown('<div class="section-title">🎯 Shooting</div>', unsafe_allow_html=True)
-        total_shots = (
-            row["INSIDE ON TARGET"] + row["INSIDE OFF TARGET"] + row["INSIDE BLOCKED"]
-            + row["OUTSIDE ON TARGET"] + row["OUTSIDE OFF TARGET"] + row["OUTSIDE BLOCKED"]
-        )
-        total_shots_on_target = row["INSIDE ON TARGET"] + row["OUTSIDE ON TARGET"]
-        total_shots_off_target = row["INSIDE OFF TARGET"] + row["OUTSIDE OFF TARGET"]
-        total_shots_blocked = row["INSIDE BLOCKED"] + row["OUTSIDE BLOCKED"]
-        stat_table([
-            ("Total Shots", fmt(total_shots)),
-            ("Total Shots On Target", fmt(total_shots_on_target)),
-            ("Total Shots Off Target", fmt(total_shots_off_target)),
-            ("Total Shots Blocked", fmt(total_shots_blocked)),
-        ])
-        shoot_col1, shoot_col2 = st.columns(2)
-        with shoot_col1:
-            st.markdown("**Inside the Box**")
-            stat_table([
-                ("Shots On Target", fmt(row["INSIDE ON TARGET"])),
-                ("Shots Off Target", fmt(row["INSIDE OFF TARGET"])),
-                ("Shots Blocked", fmt(row["INSIDE BLOCKED"])),
-            ])
-        with shoot_col2:
-            st.markdown("**Outside the Box**")
-            stat_table([
-                ("Shots On Target", fmt(row["OUTSIDE ON TARGET"])),
-                ("Shots Off Target", fmt(row["OUTSIDE OFF TARGET"])),
-                ("Shots Blocked", fmt(row["OUTSIDE BLOCKED"])),
-            ])
-        st.markdown("**Big Chances**")
-        big_chance_rows = [
-            ("Big Chances Scored", fmt(row["BIG CHANCES SCORED"])),
-            ("Big Chances Missed", fmt(row["BIG CHANCES MISSED"])),
-        ]
-        if row["BIG CHANCES SAVED"] > 0:
-            big_chance_rows.append(("Big Chances Saved", fmt(row["BIG CHANCES SAVED"])))
-        if row["PENALTY SCORED"] > 0:
-            big_chance_rows.append(("Penalty Scored", fmt(row["PENALTY SCORED"])))
-        if row["PENALTY MISSED"] > 0:
-            big_chance_rows.append(("Penalty Missed", fmt(row["PENALTY MISSED"])))
-        stat_table(big_chance_rows)
-
-        # Duels sits right after Shooting for outfield players
-        render_duels()
-
-    # ----------------------------------------------------------------------------
-    # Passing
-    # ----------------------------------------------------------------------------
-    st.markdown('<div class="section-title">🔄 Passing</div>', unsafe_allow_html=True)
-    total_passes = row["PASSES OWN HALF"] + row["PASSES OPPS HALF"]
-    total_accurate_passes = row["ACCURATE PASSES"]
-    own_half_accurate_passes = total_accurate_passes - row["OPPS HALF ACCURATE PASSES"]
-    pass_col1, pass_col2 = st.columns(2)
-    with pass_col1:
-        stat_table([
-            ("Total Passes", f'{fmt(total_accurate_passes)} / {fmt(total_passes)} accurate ({pct(total_accurate_passes, total_passes)})'),
-            ("Passes — Own Half", f'{fmt(own_half_accurate_passes)} / {fmt(row["PASSES OWN HALF"])} accurate ({pct(own_half_accurate_passes, row["PASSES OWN HALF"])})'),
-            ("Passes — Opponent's Half", f'{fmt(row["OPPS HALF ACCURATE PASSES"])} / {fmt(row["PASSES OPPS HALF"])} accurate ({pct(row["OPPS HALF ACCURATE PASSES"], row["PASSES OPPS HALF"])})'),
-        ])
-    with pass_col2:
-        stat_table([
-            ("Progressive Passes", f'{fmt(row["ACCURATE PROGRESSIVE PASSES"])} / {fmt(row["PROGRESSIVE PASSES"])} accurate ({pct(row["ACCURATE PROGRESSIVE PASSES"], row["PROGRESSIVE PASSES"])})'),
-            ("Crosses", f'{fmt(row["ACCURATE CROSSES"])} / {fmt(row["CROSSES"])} accurate ({pct(row["ACCURATE CROSSES"], row["CROSSES"])})'),
-            ("Long Balls", f'{fmt(row["SUCCESSFUL LONG BALLS"])} / {fmt(row["TOTAL LONG BALLS"])} successful ({pct(row["SUCCESSFUL LONG BALLS"], row["TOTAL LONG BALLS"])})'),
-        ])
-
-    # ----------------------------------------------------------------------------
-    # Creativity (chance creation)
-    # ----------------------------------------------------------------------------
-    st.markdown('<div class="section-title">✨ Creativity</div>', unsafe_allow_html=True)
-    stat_table([
-        ("Key Passes", fmt(row["KEY PASSES"])),
-        ("Big Chances Created", fmt(row["BIG CHANCES CREATED"])),
-    ])
-
-    # ----------------------------------------------------------------------------
-    # Possession
-    # ----------------------------------------------------------------------------
-    st.markdown('<div class="section-title">⚠️ Possession Lost & Recovered</div>', unsafe_allow_html=True)
-    total_possession_lost = (
-        row["POSSESION LOST OWN HALF"]
-        + row["POSSESSION LOST OWN HALF LED TO A SHOT"]
-        + row["POSSESSION LOST OPPs HALF"]
-        + row["POSSESSION LOST OPPs HALF LED TO A SHOT"]
-    )
-    total_ball_recovery = (
-        row["BALL RECOVERY OWN HALF"]
-        + row["BALL RECOVERY OWN HALF LED TO A SHOT"]
-        + row["BALL RECOVERY OPPs HALF"]
-        + row["BALL RECOVERY OPPs HALF LED TO A SHOT"]
-    )
-    poss_col1, poss_col2 = st.columns(2)
-    with poss_col1:
-        stat_table([
-            ("Total Possessions Lost", fmt(total_possession_lost)),
-            ("Possession Lost — Own Half", fmt(row["POSSESION LOST OWN HALF"])),
-            ("Possession Lost — Own Half Led to Opponent Shot", fmt(row["POSSESSION LOST OWN HALF LED TO A SHOT"])),
-            ("Possession Lost — Opponent's Half", fmt(row["POSSESSION LOST OPPs HALF"])),
-            ("Possession Lost — Opponent's Half Led to Opponent Shot", fmt(row["POSSESSION LOST OPPs HALF LED TO A SHOT"])),
-        ])
-    with poss_col2:
-        stat_table([
-            ("Total Ball Recoveries", fmt(total_ball_recovery)),
-            ("Ball Recovery — Own Half", fmt(row["BALL RECOVERY OWN HALF"])),
-            ("Ball Recovery — Own Half Led to Our Shot", fmt(row["BALL RECOVERY OWN HALF LED TO A SHOT"])),
-            ("Ball Recovery — Opponent's Half", fmt(row["BALL RECOVERY OPPs HALF"])),
-            ("Ball Recovery — Opponent's Half Led to Our Shot", fmt(row["BALL RECOVERY OPPs HALF LED TO A SHOT"])),
-        ])
-
-    # ----------------------------------------------------------------------------
-    # Defensive & discipline
-    # ----------------------------------------------------------------------------
-    st.markdown('<div class="section-title">🛡️ Defensive & Discipline</div>', unsafe_allow_html=True)
-    def_col1, def_col2 = st.columns(2)
-    with def_col1:
-        stat_table([
-            ("Tackles", f'{fmt(row["TACKLES WON"])} won / {fmt(row["TACKLES LOST"])} lost'),
-            ("Clearances", fmt(row["CLEARANCES"])),
-            ("Interceptions", fmt(row["INTERCEPTIONS"])),
-        ])
-    with def_col2:
-        discipline_rows = [
-            ("Fouls Won", fmt(row["FOULS WON"])),
-            ("Fouls Committed", fmt(row["FOULS COMMITTED"])),
+    if player_no_video:
+        # No event stats here: only what is known without video.
+        st.info(NO_VIDEO_NOTE_ALL if is_all_games and len(_page_ids) > 1 else NO_VIDEO_NOTE)
+        st.markdown('<div class="section-title">🛡️ Discipline</div>', unsafe_allow_html=True)
+        _known_rows = [
             ("Yellow Cards", fmt(row["YELLOW CARDS"])),
             ("Red Cards", fmt(row["RED CARDS"])),
         ]
-        if row["PENALTY WON"] > 0:
-            discipline_rows.append(("Penalty Won", fmt(row["PENALTY WON"])))
-        if row["PENALTY COMMITTED"] > 0:
-            discipline_rows.append(("Penalty Committed", fmt(row["PENALTY COMMITTED"])))
-        stat_table(discipline_rows)
+        if is_gk:
+            _known_rows.insert(0, ("Goals Conceded", fmt(row["GOALS CONCEDED"])))
+        stat_table(_known_rows)
+    else:
+        def render_duels():
+            st.markdown('<div class="section-title">🥊 Duels</div>', unsafe_allow_html=True)
+            total_duels_won = row["OFFENSIVE DUELS WON"] + row["DEFENSIVE DUELS WON"] + row["AERIAL DUES WON"]
+            total_duels = row["TOTAL OFFENSIVE DUELS"] + row["TOTAL DEFENSIVE DUELS"] + row["TOTAL AERIAL DUELS"]
+            stat_table([
+                ("Offensive Duels", f'{fmt(row["OFFENSIVE DUELS WON"])} / {fmt(row["TOTAL OFFENSIVE DUELS"])} won ({pct(row["OFFENSIVE DUELS WON"], row["TOTAL OFFENSIVE DUELS"])})'),
+                ("Defensive Duels", f'{fmt(row["DEFENSIVE DUELS WON"])} / {fmt(row["TOTAL DEFENSIVE DUELS"])} won ({pct(row["DEFENSIVE DUELS WON"], row["TOTAL DEFENSIVE DUELS"])})'),
+                ("Aerial Duels", f'{fmt(row["AERIAL DUES WON"])} / {fmt(row["TOTAL AERIAL DUELS"])} won ({pct(row["AERIAL DUES WON"], row["TOTAL AERIAL DUELS"])})'),
+                ("Total Duels", f'{fmt(total_duels_won)} / {fmt(total_duels)} won ({pct(total_duels_won, total_duels)})'),
+            ])
 
-    # Duels sits last, only for goalkeepers
-    if is_gk:
-        render_duels()
+
+        if is_gk:
+            # ------------------------------------------------------------------------
+            # Goalkeeper (shown first, replaces Shooting, for GKs only)
+            # ------------------------------------------------------------------------
+            st.markdown('<div class="section-title">🧤 Goalkeeper</div>', unsafe_allow_html=True)
+            total_saves = row["SAVES INSIDE THE BOX"] + row["SAVES OUTSIDE THE BOX"]
+            gk_rows = [
+                ("Goals Conceded", fmt(row["GOALS CONCEDED"])),
+                ("Total Saves", fmt(total_saves)),
+                ("Saves — Inside the Box", fmt(row["SAVES INSIDE THE BOX"])),
+                ("Saves — Outside the Box", fmt(row["SAVES OUTSIDE THE BOX"])),
+                ("Big Chances Saved", fmt(row["BIG CHANCES SAVED"])),
+            ]
+            if row["PENALTY SAVED"] > 0:
+                gk_rows.append(("Penalty Saved", fmt(row["PENALTY SAVED"])))
+            stat_table(gk_rows)
+        else:
+            # ------------------------------------------------------------------------
+            # Shooting
+            # ------------------------------------------------------------------------
+            st.markdown('<div class="section-title">🎯 Shooting</div>', unsafe_allow_html=True)
+            total_shots = (
+                row["INSIDE ON TARGET"] + row["INSIDE OFF TARGET"] + row["INSIDE BLOCKED"]
+                + row["OUTSIDE ON TARGET"] + row["OUTSIDE OFF TARGET"] + row["OUTSIDE BLOCKED"]
+            )
+            total_shots_on_target = row["INSIDE ON TARGET"] + row["OUTSIDE ON TARGET"]
+            total_shots_off_target = row["INSIDE OFF TARGET"] + row["OUTSIDE OFF TARGET"]
+            total_shots_blocked = row["INSIDE BLOCKED"] + row["OUTSIDE BLOCKED"]
+            stat_table([
+                ("Total Shots", fmt(total_shots)),
+                ("Total Shots On Target", fmt(total_shots_on_target)),
+                ("Total Shots Off Target", fmt(total_shots_off_target)),
+                ("Total Shots Blocked", fmt(total_shots_blocked)),
+            ])
+            shoot_col1, shoot_col2 = st.columns(2)
+            with shoot_col1:
+                st.markdown("**Inside the Box**")
+                stat_table([
+                    ("Shots On Target", fmt(row["INSIDE ON TARGET"])),
+                    ("Shots Off Target", fmt(row["INSIDE OFF TARGET"])),
+                    ("Shots Blocked", fmt(row["INSIDE BLOCKED"])),
+                ])
+            with shoot_col2:
+                st.markdown("**Outside the Box**")
+                stat_table([
+                    ("Shots On Target", fmt(row["OUTSIDE ON TARGET"])),
+                    ("Shots Off Target", fmt(row["OUTSIDE OFF TARGET"])),
+                    ("Shots Blocked", fmt(row["OUTSIDE BLOCKED"])),
+                ])
+            st.markdown("**Big Chances**")
+            big_chance_rows = [
+                ("Big Chances Scored", fmt(row["BIG CHANCES SCORED"])),
+                ("Big Chances Missed", fmt(row["BIG CHANCES MISSED"])),
+            ]
+            if row["BIG CHANCES SAVED"] > 0:
+                big_chance_rows.append(("Big Chances Saved", fmt(row["BIG CHANCES SAVED"])))
+            if row["PENALTY SCORED"] > 0:
+                big_chance_rows.append(("Penalty Scored", fmt(row["PENALTY SCORED"])))
+            if row["PENALTY MISSED"] > 0:
+                big_chance_rows.append(("Penalty Missed", fmt(row["PENALTY MISSED"])))
+            stat_table(big_chance_rows)
+
+            # Duels sits right after Shooting for outfield players
+            render_duels()
+
+        # ----------------------------------------------------------------------------
+        # Passing
+        # ----------------------------------------------------------------------------
+        st.markdown('<div class="section-title">🔄 Passing</div>', unsafe_allow_html=True)
+        total_passes = row["PASSES OWN HALF"] + row["PASSES OPPS HALF"]
+        total_accurate_passes = row["ACCURATE PASSES"]
+        own_half_accurate_passes = total_accurate_passes - row["OPPS HALF ACCURATE PASSES"]
+        pass_col1, pass_col2 = st.columns(2)
+        with pass_col1:
+            stat_table([
+                ("Total Passes", f'{fmt(total_accurate_passes)} / {fmt(total_passes)} accurate ({pct(total_accurate_passes, total_passes)})'),
+                ("Passes — Own Half", f'{fmt(own_half_accurate_passes)} / {fmt(row["PASSES OWN HALF"])} accurate ({pct(own_half_accurate_passes, row["PASSES OWN HALF"])})'),
+                ("Passes — Opponent's Half", f'{fmt(row["OPPS HALF ACCURATE PASSES"])} / {fmt(row["PASSES OPPS HALF"])} accurate ({pct(row["OPPS HALF ACCURATE PASSES"], row["PASSES OPPS HALF"])})'),
+            ])
+        with pass_col2:
+            stat_table([
+                ("Progressive Passes", f'{fmt(row["ACCURATE PROGRESSIVE PASSES"])} / {fmt(row["PROGRESSIVE PASSES"])} accurate ({pct(row["ACCURATE PROGRESSIVE PASSES"], row["PROGRESSIVE PASSES"])})'),
+                ("Crosses", f'{fmt(row["ACCURATE CROSSES"])} / {fmt(row["CROSSES"])} accurate ({pct(row["ACCURATE CROSSES"], row["CROSSES"])})'),
+                ("Long Balls", f'{fmt(row["SUCCESSFUL LONG BALLS"])} / {fmt(row["TOTAL LONG BALLS"])} successful ({pct(row["SUCCESSFUL LONG BALLS"], row["TOTAL LONG BALLS"])})'),
+            ])
+
+        # ----------------------------------------------------------------------------
+        # Creativity (chance creation)
+        # ----------------------------------------------------------------------------
+        st.markdown('<div class="section-title">✨ Creativity</div>', unsafe_allow_html=True)
+        stat_table([
+            ("Key Passes", fmt(row["KEY PASSES"])),
+            ("Big Chances Created", fmt(row["BIG CHANCES CREATED"])),
+        ])
+
+        # ----------------------------------------------------------------------------
+        # Possession
+        # ----------------------------------------------------------------------------
+        st.markdown('<div class="section-title">⚠️ Possession Lost & Recovered</div>', unsafe_allow_html=True)
+        total_possession_lost = (
+            row["POSSESION LOST OWN HALF"]
+            + row["POSSESSION LOST OWN HALF LED TO A SHOT"]
+            + row["POSSESSION LOST OPPs HALF"]
+            + row["POSSESSION LOST OPPs HALF LED TO A SHOT"]
+        )
+        total_ball_recovery = (
+            row["BALL RECOVERY OWN HALF"]
+            + row["BALL RECOVERY OWN HALF LED TO A SHOT"]
+            + row["BALL RECOVERY OPPs HALF"]
+            + row["BALL RECOVERY OPPs HALF LED TO A SHOT"]
+        )
+        poss_col1, poss_col2 = st.columns(2)
+        with poss_col1:
+            stat_table([
+                ("Total Possessions Lost", fmt(total_possession_lost)),
+                ("Possession Lost — Own Half", fmt(row["POSSESION LOST OWN HALF"])),
+                ("Possession Lost — Own Half Led to Opponent Shot", fmt(row["POSSESSION LOST OWN HALF LED TO A SHOT"])),
+                ("Possession Lost — Opponent's Half", fmt(row["POSSESSION LOST OPPs HALF"])),
+                ("Possession Lost — Opponent's Half Led to Opponent Shot", fmt(row["POSSESSION LOST OPPs HALF LED TO A SHOT"])),
+            ])
+        with poss_col2:
+            stat_table([
+                ("Total Ball Recoveries", fmt(total_ball_recovery)),
+                ("Ball Recovery — Own Half", fmt(row["BALL RECOVERY OWN HALF"])),
+                ("Ball Recovery — Own Half Led to Our Shot", fmt(row["BALL RECOVERY OWN HALF LED TO A SHOT"])),
+                ("Ball Recovery — Opponent's Half", fmt(row["BALL RECOVERY OPPs HALF"])),
+                ("Ball Recovery — Opponent's Half Led to Our Shot", fmt(row["BALL RECOVERY OPPs HALF LED TO A SHOT"])),
+            ])
+
+        # ----------------------------------------------------------------------------
+        # Defensive & discipline
+        # ----------------------------------------------------------------------------
+        st.markdown('<div class="section-title">🛡️ Defensive & Discipline</div>', unsafe_allow_html=True)
+        def_col1, def_col2 = st.columns(2)
+        with def_col1:
+            stat_table([
+                ("Tackles", f'{fmt(row["TACKLES WON"])} won / {fmt(row["TACKLES LOST"])} lost'),
+                ("Clearances", fmt(row["CLEARANCES"])),
+                ("Interceptions", fmt(row["INTERCEPTIONS"])),
+            ])
+        with def_col2:
+            discipline_rows = [
+                ("Fouls Won", fmt(row["FOULS WON"])),
+                ("Fouls Committed", fmt(row["FOULS COMMITTED"])),
+                ("Yellow Cards", fmt(row["YELLOW CARDS"])),
+                ("Red Cards", fmt(row["RED CARDS"])),
+            ]
+            if row["PENALTY WON"] > 0:
+                discipline_rows.append(("Penalty Won", fmt(row["PENALTY WON"])))
+            if row["PENALTY COMMITTED"] > 0:
+                discipline_rows.append(("Penalty Committed", fmt(row["PENALTY COMMITTED"])))
+            stat_table(discipline_rows)
+
+        # Duels sits last, only for goalkeepers
+        if is_gk:
+            render_duels()
 
     # --------------------------------------------------------------------------
     # GPS Metrics
@@ -1648,236 +1740,253 @@ else:
         })
         html_table(team_breakdown)
 
-    # ----------------------------------------------------------------------------
-    # Shooting comparison — our shooting vs opponent shooting from Sheet3
-    # ----------------------------------------------------------------------------
-    st.markdown('<div class="section-title">🎯 Shooting</div>', unsafe_allow_html=True)
+    # Matches on this page; if none has video there are no event stats at all.
+    _page_ids = list(team_history["__match_id"].unique()) if is_all_games_team else [selected_match_id]
+    team_no_video = all(i in NO_EVENT_IDS for i in _page_ids)
+    if is_all_games_team and not team_no_video:
+        _cap = no_video_caption(_page_ids, MATCH_SHORT)
+        if _cap:
+            st.caption(_cap)
 
-    team_total_shots = (
-        p2row["INSIDE ON TARGET"] + p2row["INSIDE OFF TARGET"] + p2row["INSIDE BLOCKED"]
-        + p2row["OUTSIDE ON TARGET"] + p2row["OUTSIDE OFF TARGET"] + p2row["OUTSIDE BLOCKED"]
-    )
-    team_total_shots_on_target = p2row["INSIDE ON TARGET"] + p2row["OUTSIDE ON TARGET"]
-    team_total_shots_off_target = p2row["INSIDE OFF TARGET"] + p2row["OUTSIDE OFF TARGET"]
-    team_total_shots_blocked = p2row["INSIDE BLOCKED"] + p2row["OUTSIDE BLOCKED"]
-    team_inside_box = p2row["INSIDE ON TARGET"] + p2row["INSIDE OFF TARGET"] + p2row["INSIDE BLOCKED"]
-    team_outside_box = p2row["OUTSIDE ON TARGET"] + p2row["OUTSIDE OFF TARGET"] + p2row["OUTSIDE BLOCKED"]
-    team_big_chances = p2row["BIG CHANCES SCORED"] + p2row["BIG CHANCES MISSED"]
-    team_gk_saves = p2row["SAVES INSIDE THE BOX"] + p2row["SAVES OUTSIDE THE BOX"]
-
-    opp_total_shots = opponent_shooting.get("Total Shots Opp", 0)
-    opp_on_target = opponent_shooting.get("Shots On Target Opp", 0)
-    opp_off_target = opponent_shooting.get("Shots Off Target Opp", 0)
-    opp_blocked = opponent_shooting.get("Shots Blocked Opp", 0)
-    opp_inside_box = opponent_shooting.get("Inside the Box Opp", 0)
-    opp_outside_box = opponent_shooting.get("Outside the Box Opp", 0)
-    opp_big_chances = opponent_shooting.get("Big Chances Opp", 0)
-    opp_gk_saves = opponent_shooting.get("GK Saves Opp", 0)
-
-    opponent_label = selected_match_meta["opponent"] if not is_all_games_team else "Opponents"
-
-    # Contextual colors: whoever leads a given stat is highlighted (orange for
-    # us, red for the opponent); the trailing side stays plain; a tie keeps
-    # both neutral.
-    LEAD_US = ORANGE
-    LEAD_OPP = "#ef4444"
-    TIE = "#9ca3af"
-
-    def comparison_row(label, us_val, opp_val):
-        if us_val > opp_val:
-            us_style = f'font-weight:700; color:{LEAD_US};'
-            opp_style = 'color:#e5e5e5;'
-        elif opp_val > us_val:
-            us_style = 'color:#e5e5e5;'
-            opp_style = f'font-weight:700; color:{LEAD_OPP};'
-        else:
-            us_style = opp_style = f'color:{TIE};'
-
-        return (
-            f'<tr><td>{label}</td>'
-            f'<td style="{us_style}">{fmt(us_val)}</td>'
-            f'<td style="{opp_style}">{fmt(opp_val)}</td></tr>'
-        )
-
-    rows_html = "".join([
-        comparison_row("Total Shots", team_total_shots, opp_total_shots),
-        comparison_row("Shots On Target", team_total_shots_on_target, opp_on_target),
-        comparison_row("Shots Off Target", team_total_shots_off_target, opp_off_target),
-        comparison_row("Shots Blocked", team_total_shots_blocked, opp_blocked),
-        comparison_row("Inside the Box", team_inside_box, opp_inside_box),
-        comparison_row("Outside the Box", team_outside_box, opp_outside_box),
-        comparison_row("Big Chances", team_big_chances, opp_big_chances),
-        comparison_row("GK Saves", team_gk_saves, opp_gk_saves),
-    ])
-
-    st.markdown(
-        f'<table class="compare-table"><tr><th></th><th>{TEAM_NAME}</th><th>{opponent_label}</th></tr>{rows_html}</table>',
-        unsafe_allow_html=True,
-    )
-
-    # Keep the detailed MPAM FC shooting breakdown below the comparison.
-    shoot_col1, shoot_col2 = st.columns(2)
-    with shoot_col1:
-        st.markdown(f"**{TEAM_NAME} — Inside the Box**")
-        stat_table([
-            ("Shots On Target", fmt(p2row["INSIDE ON TARGET"])),
-            ("Shots Off Target", fmt(p2row["INSIDE OFF TARGET"])),
-            ("Shots Blocked", fmt(p2row["INSIDE BLOCKED"])),
-        ])
-    with shoot_col2:
-        st.markdown(f"**{TEAM_NAME} — Outside the Box**")
-        stat_table([
-            ("Shots On Target", fmt(p2row["OUTSIDE ON TARGET"])),
-            ("Shots Off Target", fmt(p2row["OUTSIDE OFF TARGET"])),
-            ("Shots Blocked", fmt(p2row["OUTSIDE BLOCKED"])),
-        ])
-
-    st.markdown(f"**{TEAM_NAME} — Big Chances**")
-    team_big_chance_rows = [
-        ("Big Chances Scored", fmt(p2row["BIG CHANCES SCORED"])),
-        ("Big Chances Missed", fmt(p2row["BIG CHANCES MISSED"])),
-    ]
-    if p2row["PENALTY SCORED"] > 0:
-        team_big_chance_rows.append(("Penalty Scored", fmt(p2row["PENALTY SCORED"])))
-    if p2row["PENALTY MISSED"] > 0:
-        team_big_chance_rows.append(("Penalty Missed", fmt(p2row["PENALTY MISSED"])))
-    stat_table(team_big_chance_rows)
-
-    # ----------------------------------------------------------------------------
-    # Duels
-    # ----------------------------------------------------------------------------
-    st.markdown('<div class="section-title">🥊 Duels</div>', unsafe_allow_html=True)
-    team_total_duels_won = trow["Offensive Duels Won"] + trow["Defensive Duels Won"] + trow["Aerial Duels Won"]
-    team_total_duels = trow["Total Offensive Duels"] + trow["Total Defensive Duels"] + trow["Total Aerial Duels"]
-
-    def duel_row(label, won, total):
-        if total > 0:
-            win_pct = int(round_half_up(won / total * 100))
-            pct_text = f"{win_pct}%"
-            color = ORANGE if win_pct > 50 else "#ef4444" if win_pct < 50 else "#9ca3af"
-        else:
-            pct_text = "—"
-            color = "#9ca3af"
-        return (
-            f'<tr><td class="label">{label}</td>'
-            f'<td class="value" style="color:{color};">{fmt(won)} / {fmt(total)} won ({pct_text})</td></tr>'
-        )
-
-    duel_rows_html = "".join([
-        duel_row("Offensive Duels", trow["Offensive Duels Won"], trow["Total Offensive Duels"]),
-        duel_row("Defensive Duels", trow["Defensive Duels Won"], trow["Total Defensive Duels"]),
-        duel_row("Aerial Duels", trow["Aerial Duels Won"], trow["Total Aerial Duels"]),
-        duel_row("Total Duels", team_total_duels_won, team_total_duels),
-    ])
-    st.markdown(f'<table class="stat-table">{duel_rows_html}</table>', unsafe_allow_html=True)
-
-    # ----------------------------------------------------------------------------
-    # Passing (from Sheet2, summed across all players — same format as player cards)
-    # ----------------------------------------------------------------------------
-    st.markdown('<div class="section-title">🔄 Passing</div>', unsafe_allow_html=True)
-    team_total_passes = p2row["PASSES OWN HALF"] + p2row["PASSES OPPS HALF"]
-    team_total_accurate_passes = p2row["ACCURATE PASSES"]
-    team_own_half_accurate_passes = team_total_accurate_passes - p2row["OPPS HALF ACCURATE PASSES"]
-    pass_col1, pass_col2 = st.columns(2)
-    with pass_col1:
-        stat_table([
-            ("Total Passes", f'{fmt(team_total_accurate_passes)} / {fmt(team_total_passes)} accurate ({pct(team_total_accurate_passes, team_total_passes)})'),
-            ("Passes — Own Half", f'{fmt(team_own_half_accurate_passes)} / {fmt(p2row["PASSES OWN HALF"])} accurate ({pct(team_own_half_accurate_passes, p2row["PASSES OWN HALF"])})'),
-            ("Passes — Opponent's Half", f'{fmt(p2row["OPPS HALF ACCURATE PASSES"])} / {fmt(p2row["PASSES OPPS HALF"])} accurate ({pct(p2row["OPPS HALF ACCURATE PASSES"], p2row["PASSES OPPS HALF"])})'),
-        ])
-    with pass_col2:
-        stat_table([
-            ("Progressive Passes", f'{fmt(p2row["ACCURATE PROGRESSIVE PASSES"])} / {fmt(p2row["PROGRESSIVE PASSES"])} accurate ({pct(p2row["ACCURATE PROGRESSIVE PASSES"], p2row["PROGRESSIVE PASSES"])})'),
-            ("Crosses", f'{fmt(p2row["ACCURATE CROSSES"])} / {fmt(p2row["CROSSES"])} accurate ({pct(p2row["ACCURATE CROSSES"], p2row["CROSSES"])})'),
-            ("Long Balls", f'{fmt(p2row["SUCCESSFUL LONG BALLS"])} / {fmt(p2row["TOTAL LONG BALLS"])} successful ({pct(p2row["SUCCESSFUL LONG BALLS"], p2row["TOTAL LONG BALLS"])})'),
-        ])
-
-    # ----------------------------------------------------------------------------
-    # Creativity
-    # ----------------------------------------------------------------------------
-    st.markdown('<div class="section-title">✨ Creativity</div>', unsafe_allow_html=True)
-    stat_table([
-        ("Big Chances Created", fmt(trow["Created"])),
-        ("Key Passes", fmt(p2row["KEY PASSES"])),
-    ])
-
-    # ----------------------------------------------------------------------------
-    # Possession
-    # ----------------------------------------------------------------------------
-    st.markdown('<div class="section-title">⚠️ Possession Lost & Recovered</div>', unsafe_allow_html=True)
-    total_possession_lost_team = (
-        trow["Possession Lost Own Half"]
-        + trow["Possession Lost Own Half led to a shot"]
-        + trow["Possession Lost Opps Half"]
-        + trow["Possession Lost Opps Half led to a shot"]
-    )
-    total_ball_recovery_team = (
-        trow["Ball Recoveries Own Half"]
-        + trow["Ball Recoveries Own Half led to a shot"]
-        + trow["Ball Recoveries Opps Half"]
-        + trow["Ball Recoveries Opps Half led to a shot"]
-    )
-    poss_col1, poss_col2 = st.columns(2)
-    with poss_col1:
-        stat_table([
-            ("Total Possessions Lost", fmt(total_possession_lost_team)),
-            ("Possession Lost — Own Half", fmt(trow["Possession Lost Own Half"])),
-            ("Possession Lost — Own Half Led to a Shot", fmt(trow["Possession Lost Own Half led to a shot"])),
-            ("Possession Lost — Opponent's Half", fmt(trow["Possession Lost Opps Half"])),
-            ("Possession Lost — Opponent's Half Led to a Shot", fmt(trow["Possession Lost Opps Half led to a shot"])),
-        ])
-    with poss_col2:
-        stat_table([
-            ("Total Ball Recoveries", fmt(total_ball_recovery_team)),
-            ("Ball Recovery — Own Half", fmt(trow["Ball Recoveries Own Half"])),
-            ("Ball Recovery — Own Half Led to a Shot", fmt(trow["Ball Recoveries Own Half led to a shot"])),
-            ("Ball Recovery — Opponent's Half", fmt(trow["Ball Recoveries Opps Half"])),
-            ("Ball Recovery — Opponent's Half Led to a Shot", fmt(trow["Ball Recoveries Opps Half led to a shot"])),
-        ])
-
-    # ----------------------------------------------------------------------------
-    # Defensive & Discipline
-    # ----------------------------------------------------------------------------
-    st.markdown('<div class="section-title">🛡️ Defensive & Discipline</div>', unsafe_allow_html=True)
-    def_col1, def_col2 = st.columns(2)
-    with def_col1:
-        stat_table([
-            ("Tackles", f'{fmt(p2row["TACKLES WON"])} won / {fmt(p2row["TACKLES LOST"])} lost'),
-            ("Fouls Won", fmt(trow["Fouls Won"])),
-            ("Fouls Committed", fmt(trow["Fouls Commited"])),
-        ])
-    with def_col2:
+    if team_no_video:
+        # No event stats here: only what is known without video.
+        st.info(NO_VIDEO_NOTE_ALL if is_all_games_team and len(_page_ids) > 1 else NO_VIDEO_NOTE)
+        st.markdown('<div class="section-title">🛡️ Discipline</div>', unsafe_allow_html=True)
         stat_table([
             ("Yellow Cards", fmt(trow["Yellow Cards"])),
             ("Red Cards", fmt(trow["Red Cards"])),
         ])
+    else:
+        # ----------------------------------------------------------------------------
+        # Shooting comparison — our shooting vs opponent shooting from Sheet3
+        # ----------------------------------------------------------------------------
+        st.markdown('<div class="section-title">🎯 Shooting</div>', unsafe_allow_html=True)
 
-    # ----------------------------------------------------------------------------
-    # Set Pieces (corners + long-ball free-kick chances — team-only, no player equivalent)
-    # ----------------------------------------------------------------------------
-    st.markdown('<div class="section-title">🚩 Set Pieces</div>', unsafe_allow_html=True)
-    st.caption("Free kicks here are long-ball delivery chances near the box, treated like corners — not the team's total fouls for the match (see Defensive & Discipline for that).")
-    sp_col1, sp_col2 = st.columns(2)
-    with sp_col1:
-        st.markdown("**For**")
-        stat_table([
-            ("Corners", fmt(trow["Corners"])),
-            ("Corners → Attempt", fmt(trow["Corners led to an attempt"])),
-            ("Corners → Goal", fmt(trow["Corners led to goal"])),
-            ("Long-Ball Free Kicks", fmt(trow["Fouls for"])),
-            ("Free Kicks → Attempt", fmt(trow["Fouls led to an attempt"])),
-            ("Free Kicks → Goal", fmt(trow["Fouls led to goal"])),
+        team_total_shots = (
+            p2row["INSIDE ON TARGET"] + p2row["INSIDE OFF TARGET"] + p2row["INSIDE BLOCKED"]
+            + p2row["OUTSIDE ON TARGET"] + p2row["OUTSIDE OFF TARGET"] + p2row["OUTSIDE BLOCKED"]
+        )
+        team_total_shots_on_target = p2row["INSIDE ON TARGET"] + p2row["OUTSIDE ON TARGET"]
+        team_total_shots_off_target = p2row["INSIDE OFF TARGET"] + p2row["OUTSIDE OFF TARGET"]
+        team_total_shots_blocked = p2row["INSIDE BLOCKED"] + p2row["OUTSIDE BLOCKED"]
+        team_inside_box = p2row["INSIDE ON TARGET"] + p2row["INSIDE OFF TARGET"] + p2row["INSIDE BLOCKED"]
+        team_outside_box = p2row["OUTSIDE ON TARGET"] + p2row["OUTSIDE OFF TARGET"] + p2row["OUTSIDE BLOCKED"]
+        team_big_chances = p2row["BIG CHANCES SCORED"] + p2row["BIG CHANCES MISSED"]
+        team_gk_saves = p2row["SAVES INSIDE THE BOX"] + p2row["SAVES OUTSIDE THE BOX"]
+
+        opp_total_shots = opponent_shooting.get("Total Shots Opp", 0)
+        opp_on_target = opponent_shooting.get("Shots On Target Opp", 0)
+        opp_off_target = opponent_shooting.get("Shots Off Target Opp", 0)
+        opp_blocked = opponent_shooting.get("Shots Blocked Opp", 0)
+        opp_inside_box = opponent_shooting.get("Inside the Box Opp", 0)
+        opp_outside_box = opponent_shooting.get("Outside the Box Opp", 0)
+        opp_big_chances = opponent_shooting.get("Big Chances Opp", 0)
+        opp_gk_saves = opponent_shooting.get("GK Saves Opp", 0)
+
+        opponent_label = selected_match_meta["opponent"] if not is_all_games_team else "Opponents"
+
+        # Contextual colors: whoever leads a given stat is highlighted (orange for
+        # us, red for the opponent); the trailing side stays plain; a tie keeps
+        # both neutral.
+        LEAD_US = ORANGE
+        LEAD_OPP = "#ef4444"
+        TIE = "#9ca3af"
+
+        def comparison_row(label, us_val, opp_val):
+            if us_val > opp_val:
+                us_style = f'font-weight:700; color:{LEAD_US};'
+                opp_style = 'color:#e5e5e5;'
+            elif opp_val > us_val:
+                us_style = 'color:#e5e5e5;'
+                opp_style = f'font-weight:700; color:{LEAD_OPP};'
+            else:
+                us_style = opp_style = f'color:{TIE};'
+
+            return (
+                f'<tr><td>{label}</td>'
+                f'<td style="{us_style}">{fmt(us_val)}</td>'
+                f'<td style="{opp_style}">{fmt(opp_val)}</td></tr>'
+            )
+
+        rows_html = "".join([
+            comparison_row("Total Shots", team_total_shots, opp_total_shots),
+            comparison_row("Shots On Target", team_total_shots_on_target, opp_on_target),
+            comparison_row("Shots Off Target", team_total_shots_off_target, opp_off_target),
+            comparison_row("Shots Blocked", team_total_shots_blocked, opp_blocked),
+            comparison_row("Inside the Box", team_inside_box, opp_inside_box),
+            comparison_row("Outside the Box", team_outside_box, opp_outside_box),
+            comparison_row("Big Chances", team_big_chances, opp_big_chances),
+            comparison_row("GK Saves", team_gk_saves, opp_gk_saves),
         ])
-    with sp_col2:
-        st.markdown("**Against**")
-        stat_table([
-            ("Corners", fmt(trow["Opps Corners"])),
-            ("Corners → Attempt", fmt(trow["Opps Corners led to an attempt"])),
-            ("Corners → Goal", fmt(trow["Opps Corners led to goal"])),
-            ("Long-Ball Free Kicks", fmt(trow["Fouls Against"])),
-            ("Free Kicks → Attempt", fmt(trow["Opps Fouls led to an attempt"])),
-            ("Free Kicks → Goal", fmt(trow["Opps Fouls led to goal"])),
+
+        st.markdown(
+            f'<table class="compare-table"><tr><th></th><th>{TEAM_NAME}</th><th>{opponent_label}</th></tr>{rows_html}</table>',
+            unsafe_allow_html=True,
+        )
+
+        # Keep the detailed MPAM FC shooting breakdown below the comparison.
+        shoot_col1, shoot_col2 = st.columns(2)
+        with shoot_col1:
+            st.markdown(f"**{TEAM_NAME} — Inside the Box**")
+            stat_table([
+                ("Shots On Target", fmt(p2row["INSIDE ON TARGET"])),
+                ("Shots Off Target", fmt(p2row["INSIDE OFF TARGET"])),
+                ("Shots Blocked", fmt(p2row["INSIDE BLOCKED"])),
+            ])
+        with shoot_col2:
+            st.markdown(f"**{TEAM_NAME} — Outside the Box**")
+            stat_table([
+                ("Shots On Target", fmt(p2row["OUTSIDE ON TARGET"])),
+                ("Shots Off Target", fmt(p2row["OUTSIDE OFF TARGET"])),
+                ("Shots Blocked", fmt(p2row["OUTSIDE BLOCKED"])),
+            ])
+
+        st.markdown(f"**{TEAM_NAME} — Big Chances**")
+        team_big_chance_rows = [
+            ("Big Chances Scored", fmt(p2row["BIG CHANCES SCORED"])),
+            ("Big Chances Missed", fmt(p2row["BIG CHANCES MISSED"])),
+        ]
+        if p2row["PENALTY SCORED"] > 0:
+            team_big_chance_rows.append(("Penalty Scored", fmt(p2row["PENALTY SCORED"])))
+        if p2row["PENALTY MISSED"] > 0:
+            team_big_chance_rows.append(("Penalty Missed", fmt(p2row["PENALTY MISSED"])))
+        stat_table(team_big_chance_rows)
+
+        # ----------------------------------------------------------------------------
+        # Duels
+        # ----------------------------------------------------------------------------
+        st.markdown('<div class="section-title">🥊 Duels</div>', unsafe_allow_html=True)
+        team_total_duels_won = trow["Offensive Duels Won"] + trow["Defensive Duels Won"] + trow["Aerial Duels Won"]
+        team_total_duels = trow["Total Offensive Duels"] + trow["Total Defensive Duels"] + trow["Total Aerial Duels"]
+
+        def duel_row(label, won, total):
+            if total > 0:
+                win_pct = int(round_half_up(won / total * 100))
+                pct_text = f"{win_pct}%"
+                color = ORANGE if win_pct > 50 else "#ef4444" if win_pct < 50 else "#9ca3af"
+            else:
+                pct_text = "—"
+                color = "#9ca3af"
+            return (
+                f'<tr><td class="label">{label}</td>'
+                f'<td class="value" style="color:{color};">{fmt(won)} / {fmt(total)} won ({pct_text})</td></tr>'
+            )
+
+        duel_rows_html = "".join([
+            duel_row("Offensive Duels", trow["Offensive Duels Won"], trow["Total Offensive Duels"]),
+            duel_row("Defensive Duels", trow["Defensive Duels Won"], trow["Total Defensive Duels"]),
+            duel_row("Aerial Duels", trow["Aerial Duels Won"], trow["Total Aerial Duels"]),
+            duel_row("Total Duels", team_total_duels_won, team_total_duels),
         ])
+        st.markdown(f'<table class="stat-table">{duel_rows_html}</table>', unsafe_allow_html=True)
+
+        # ----------------------------------------------------------------------------
+        # Passing (from Sheet2, summed across all players — same format as player cards)
+        # ----------------------------------------------------------------------------
+        st.markdown('<div class="section-title">🔄 Passing</div>', unsafe_allow_html=True)
+        team_total_passes = p2row["PASSES OWN HALF"] + p2row["PASSES OPPS HALF"]
+        team_total_accurate_passes = p2row["ACCURATE PASSES"]
+        team_own_half_accurate_passes = team_total_accurate_passes - p2row["OPPS HALF ACCURATE PASSES"]
+        pass_col1, pass_col2 = st.columns(2)
+        with pass_col1:
+            stat_table([
+                ("Total Passes", f'{fmt(team_total_accurate_passes)} / {fmt(team_total_passes)} accurate ({pct(team_total_accurate_passes, team_total_passes)})'),
+                ("Passes — Own Half", f'{fmt(team_own_half_accurate_passes)} / {fmt(p2row["PASSES OWN HALF"])} accurate ({pct(team_own_half_accurate_passes, p2row["PASSES OWN HALF"])})'),
+                ("Passes — Opponent's Half", f'{fmt(p2row["OPPS HALF ACCURATE PASSES"])} / {fmt(p2row["PASSES OPPS HALF"])} accurate ({pct(p2row["OPPS HALF ACCURATE PASSES"], p2row["PASSES OPPS HALF"])})'),
+            ])
+        with pass_col2:
+            stat_table([
+                ("Progressive Passes", f'{fmt(p2row["ACCURATE PROGRESSIVE PASSES"])} / {fmt(p2row["PROGRESSIVE PASSES"])} accurate ({pct(p2row["ACCURATE PROGRESSIVE PASSES"], p2row["PROGRESSIVE PASSES"])})'),
+                ("Crosses", f'{fmt(p2row["ACCURATE CROSSES"])} / {fmt(p2row["CROSSES"])} accurate ({pct(p2row["ACCURATE CROSSES"], p2row["CROSSES"])})'),
+                ("Long Balls", f'{fmt(p2row["SUCCESSFUL LONG BALLS"])} / {fmt(p2row["TOTAL LONG BALLS"])} successful ({pct(p2row["SUCCESSFUL LONG BALLS"], p2row["TOTAL LONG BALLS"])})'),
+            ])
+
+        # ----------------------------------------------------------------------------
+        # Creativity
+        # ----------------------------------------------------------------------------
+        st.markdown('<div class="section-title">✨ Creativity</div>', unsafe_allow_html=True)
+        stat_table([
+            ("Big Chances Created", fmt(trow["Created"])),
+            ("Key Passes", fmt(p2row["KEY PASSES"])),
+        ])
+
+        # ----------------------------------------------------------------------------
+        # Possession
+        # ----------------------------------------------------------------------------
+        st.markdown('<div class="section-title">⚠️ Possession Lost & Recovered</div>', unsafe_allow_html=True)
+        total_possession_lost_team = (
+            trow["Possession Lost Own Half"]
+            + trow["Possession Lost Own Half led to a shot"]
+            + trow["Possession Lost Opps Half"]
+            + trow["Possession Lost Opps Half led to a shot"]
+        )
+        total_ball_recovery_team = (
+            trow["Ball Recoveries Own Half"]
+            + trow["Ball Recoveries Own Half led to a shot"]
+            + trow["Ball Recoveries Opps Half"]
+            + trow["Ball Recoveries Opps Half led to a shot"]
+        )
+        poss_col1, poss_col2 = st.columns(2)
+        with poss_col1:
+            stat_table([
+                ("Total Possessions Lost", fmt(total_possession_lost_team)),
+                ("Possession Lost — Own Half", fmt(trow["Possession Lost Own Half"])),
+                ("Possession Lost — Own Half Led to a Shot", fmt(trow["Possession Lost Own Half led to a shot"])),
+                ("Possession Lost — Opponent's Half", fmt(trow["Possession Lost Opps Half"])),
+                ("Possession Lost — Opponent's Half Led to a Shot", fmt(trow["Possession Lost Opps Half led to a shot"])),
+            ])
+        with poss_col2:
+            stat_table([
+                ("Total Ball Recoveries", fmt(total_ball_recovery_team)),
+                ("Ball Recovery — Own Half", fmt(trow["Ball Recoveries Own Half"])),
+                ("Ball Recovery — Own Half Led to a Shot", fmt(trow["Ball Recoveries Own Half led to a shot"])),
+                ("Ball Recovery — Opponent's Half", fmt(trow["Ball Recoveries Opps Half"])),
+                ("Ball Recovery — Opponent's Half Led to a Shot", fmt(trow["Ball Recoveries Opps Half led to a shot"])),
+            ])
+
+        # ----------------------------------------------------------------------------
+        # Defensive & Discipline
+        # ----------------------------------------------------------------------------
+        st.markdown('<div class="section-title">🛡️ Defensive & Discipline</div>', unsafe_allow_html=True)
+        def_col1, def_col2 = st.columns(2)
+        with def_col1:
+            stat_table([
+                ("Tackles", f'{fmt(p2row["TACKLES WON"])} won / {fmt(p2row["TACKLES LOST"])} lost'),
+                ("Fouls Won", fmt(trow["Fouls Won"])),
+                ("Fouls Committed", fmt(trow["Fouls Commited"])),
+            ])
+        with def_col2:
+            stat_table([
+                ("Yellow Cards", fmt(trow["Yellow Cards"])),
+                ("Red Cards", fmt(trow["Red Cards"])),
+            ])
+
+        # ----------------------------------------------------------------------------
+        # Set Pieces (corners + long-ball free-kick chances — team-only, no player equivalent)
+        # ----------------------------------------------------------------------------
+        st.markdown('<div class="section-title">🚩 Set Pieces</div>', unsafe_allow_html=True)
+        st.caption("Free kicks here are long-ball delivery chances near the box, treated like corners — not the team's total fouls for the match (see Defensive & Discipline for that).")
+        sp_col1, sp_col2 = st.columns(2)
+        with sp_col1:
+            st.markdown("**For**")
+            stat_table([
+                ("Corners", fmt(trow["Corners"])),
+                ("Corners → Attempt", fmt(trow["Corners led to an attempt"])),
+                ("Corners → Goal", fmt(trow["Corners led to goal"])),
+                ("Long-Ball Free Kicks", fmt(trow["Fouls for"])),
+                ("Free Kicks → Attempt", fmt(trow["Fouls led to an attempt"])),
+                ("Free Kicks → Goal", fmt(trow["Fouls led to goal"])),
+            ])
+        with sp_col2:
+            st.markdown("**Against**")
+            stat_table([
+                ("Corners", fmt(trow["Opps Corners"])),
+                ("Corners → Attempt", fmt(trow["Opps Corners led to an attempt"])),
+                ("Corners → Goal", fmt(trow["Opps Corners led to goal"])),
+                ("Long-Ball Free Kicks", fmt(trow["Fouls Against"])),
+                ("Free Kicks → Attempt", fmt(trow["Opps Fouls led to an attempt"])),
+                ("Free Kicks → Goal", fmt(trow["Opps Fouls led to goal"])),
+            ])
 
     # ----------------------------------------------------------------------------
     # GPS Metrics
